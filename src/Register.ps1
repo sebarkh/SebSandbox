@@ -1,5 +1,5 @@
 ﻿param([switch]$Remove)
-# Rejestruje SebSandbox w systemie wg install.json: menu kontekstowe (.exe/.msi), skróty, wpis w "Zainstalowane aplikacje".
+# Rejestruje SebSandbox w systemie wg install.json: menu kontekstowe (.exe/.msi i foldery), skróty, wpis w "Zainstalowane aplikacje".
 # -Remove usuwa wszystkie te wpisy. Dotyczy bieżącego użytkownika (HKCU, jego menu Start i pulpit).
 $root    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $cfgPath = Join-Path $root 'install.json'
@@ -21,6 +21,9 @@ foreach ($ext in '.exe', '.msi') {
         if (Test-Path $p) { Remove-Item $p -Recurse -Force }
     }
 }
+foreach ($p in 'HKCU:\Software\Classes\Directory\shell\SebSandboxConsole', 'HKCU:\Software\Classes\Directory\Background\shell\SebSandboxConsole') {
+    if (Test-Path $p) { Remove-Item $p -Recurse -Force }
+}
 foreach ($l in $startLnk, $deskLnk) { if (Test-Path -LiteralPath $l) { Remove-Item -LiteralPath $l -Force } }
 if (Test-Path $uninst) { Remove-Item $uninst -Recurse -Force }
 if ($Remove) { return }
@@ -33,6 +36,14 @@ if ($cfg.ContextMenu) {
         Set-ItemProperty -Path $k -Name '(default)' -Value 'Uruchom w piaskownicy'
         Set-ItemProperty -Path $k -Name 'Icon' -Value $icon
         Set-ItemProperty -Path "$k\command" -Name '(default)' -Value "powershell.exe $psArgs -Path `"%1`""
+    }
+    # folder: konsola w piaskownicy z tym folderem (pełny dostęp); na folderze i w tle otwartego folderu
+    foreach ($pair in @(@('Directory', '%1'), @('Directory\Background', '%V'))) {
+        $k = "HKCU:\Software\Classes\$($pair[0])\shell\SebSandboxConsole"
+        New-Item -Path "$k\command" -Force | Out-Null
+        Set-ItemProperty -Path $k -Name '(default)' -Value 'Konsola w piaskownicy (pełny dostęp do folderu)'
+        Set-ItemProperty -Path $k -Name 'Icon' -Value $icon
+        Set-ItemProperty -Path "$k\command" -Name '(default)' -Value "powershell.exe $psArgs -Folder `"$($pair[1])`""
     }
 }
 

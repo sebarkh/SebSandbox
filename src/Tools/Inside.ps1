@@ -46,7 +46,54 @@ $targetFile = Join-Path $inDir 'target.txt'
 $appMode = Test-Path -LiteralPath $targetFile
 if ($appMode) {
     $rel     = ([IO.File]::ReadAllText($targetFile)).Trim()
-    $exe     = Join-Path 'C:\Test\App' $rel
+    $appRoot = 'C:\Test\App'
+    $isoFile = Join-Path $inDir 'iso.txt'
+    if (Test-Path -LiteralPath $isoFile) {
+        # obraz ISO: montujemy go w piaskownicy; gdy się nie da z folderu podłączonego, kopiujemy plik .iso lokalnie i próbujemy znowu
+        $isoName, $isoSub = ([IO.File]::ReadAllText($isoFile)).Trim().Split('|', 2)
+        $isoPath = Join-Path 'C:\Test\Iso' $isoName
+        $isoErr = @()
+        $letter = $null
+        foreach ($try in 1, 2) {
+            if ($try -eq 2) {
+                $isoBusy = New-Object System.Windows.Forms.Form
+                $isoBusy.Text = 'SebSandbox'; $isoBusy.TopMost = $true; $isoBusy.Size = '460,120'; $isoBusy.StartPosition = 'CenterScreen'; $isoBusy.FormBorderStyle = 'FixedDialog'; $isoBusy.ControlBox = $false
+                $ibl = New-Object System.Windows.Forms.Label; $ibl.Dock = 'Fill'; $ibl.TextAlign = 'MiddleCenter'
+                $ibl.Text = "Kopiuję $isoName do piaskownicy (na Twoim dysku nic nie przybywa)..."
+                $isoBusy.Controls.Add($ibl); $isoBusy.Show(); $isoBusy.Refresh()
+                New-Item -ItemType Directory -Path 'C:\IsoCopy' -Force | Out-Null
+                try { Copy-Item -LiteralPath $isoPath -Destination 'C:\IsoCopy' -Force -ErrorAction Stop } catch { $isoErr += "kopiowanie: $($_.Exception.Message)" }
+                $isoBusy.Close()
+                $isoPath = Join-Path 'C:\IsoCopy' $isoName
+            }
+            try {
+                [void](Mount-DiskImage -ImagePath $isoPath -Access ReadOnly -PassThru -ErrorAction Stop)
+            } catch { $isoErr += "próba ${try}: $($_.Exception.Message)"; continue }
+            # piaskownica nie nadaje sama litery montowanym obrazom - czekamy chwilę, a potem nadajemy ją sami
+            for ($w = 0; $w -lt 40 -and -not $letter; $w++) {
+                $letter = (Get-DiskImage -ImagePath $isoPath -ErrorAction SilentlyContinue | Get-Volume -ErrorAction SilentlyContinue).DriveLetter
+                if (-not $letter) { $letter = (Get-CimInstance Win32_Volume -Filter 'DriveType=5' -ErrorAction SilentlyContinue | Where-Object DriveLetter | Select-Object -First 1).DriveLetter }
+                if (-not $letter -and $w -ge 4) {
+                    $cdv = Get-CimInstance Win32_Volume -Filter 'DriveType=5' -ErrorAction SilentlyContinue | Where-Object { -not $_.DriveLetter } | Select-Object -First 1
+                    if ($cdv) {
+                        $used = @((Get-PSDrive -PSProvider FileSystem).Name)
+                        $free = [char[]]('RSTUVWXYQPONMLKJIH') | Where-Object { [string]$_ -notin $used } | Select-Object -First 1
+                        try { Set-CimInstance -InputObject $cdv -Property @{ DriveLetter = "${free}:" } -ErrorAction Stop } catch { $isoErr += "nadanie litery ${free}: $($_.Exception.Message)" }
+                    } elseif ($w -eq 4) { $isoErr += 'po zamontowaniu nie widać woluminu CD (Win32_Volume)' }
+                }
+                if ($letter) { $letter = ([string]$letter).TrimEnd(':') } else { Start-Sleep -Milliseconds 500 }
+            }
+            if ($letter) { $auditInfo += "ISO $isoName zamontowane jako ${letter}: (sposób ${try}: $(if ($try -eq 1) { 'bez kopiowania' } else { 'kopia w piaskownicy' }))."; break }
+            $isoErr += "próba ${try}: zamontowano, ale bez litery dysku"
+            break
+        }
+        if (-not $letter) {
+            $auditInfo += "Nie udało się zamontować ISO $isoName - " + ($isoErr -join '; ')
+            [void][System.Windows.Forms.MessageBox]::Show("Nie udało się zamontować $isoName w piaskownicy.`n`n" + ($isoErr -join "`n"), 'SebSandbox')
+        }
+        $appRoot = if ($isoSub) { "${letter}:\$isoSub" } else { "${letter}:\" }
+    }
+    $exe     = Join-Path $appRoot $rel
     $srcName = Split-Path -Leaf $exe
     $work    = Split-Path -Parent $exe
 } else {
@@ -349,6 +396,49 @@ $periodic.Add_Tick({
     $periodic.Start()
 })
 
+# ---------- Zabieranie zainstalowanego programu (polecenie z okna raportu na PC: C:\Test\In\take.txt) ----------
+# gdzie instalatory kładą programy/gry: Program Files (oba), AppData\Local\Programs, C:\Games (każda gra osobno)
+# i nowe foldery wprost na C:\ (np. C:\GOG Games) - bez folderów systemowych i roboczych SebSandbox
+$takeRoots = @('C:\Program Files', 'C:\Program Files (x86)', (Join-Path $env:LOCALAPPDATA 'Programs'), 'C:\Games', 'C:\Gry')
+$rootSkip  = @('Program Files', 'Program Files (x86)', 'ProgramData', 'Users', 'Windows', 'PerfLogs', 'Recovery',
+               'System Volume Information', 'Test', 'TestRun', 'IsoCopy', 'Games', 'Gry', 'inetpub', 'Intel', 'AMD', 'NVIDIA', 'OneDriveTemp')
+function Get-ProgDirs {
+    $h = @{}
+    foreach ($r in $takeRoots) { if (Test-Path -LiteralPath $r) { Get-ChildItem -LiteralPath $r -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { $h[$_.FullName] = 1 } } }
+    Get-ChildItem -LiteralPath 'C:\' -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notin $rootSkip -and $_.Name -notlike '$*' -and -not ($_.Attributes -band [IO.FileAttributes]::System) } |
+        ForEach-Object { $h[$_.FullName] = 1 }
+    $h
+}
+$script:lastTake = $null
+$takeWatch = New-Object System.Windows.Forms.Timer
+$takeWatch.Interval = 2000
+$takeWatch.Add_Tick({
+    $tf = Join-Path $inDir 'take.txt'
+    if (-not (Test-Path -LiteralPath $tf)) { return }
+    $id = $null; try { $id = ([IO.File]::ReadAllText($tf)).Trim() } catch { return }
+    if (-not $id -or $id -eq $script:lastTake) { return }
+    $script:lastTake = $id
+    $takeWatch.Stop()
+    $dstRoot = Join-Path $outDir 'Take'
+    New-Item -ItemType Directory -Path $dstRoot -Force | Out-Null
+    $new = @((Get-ProgDirs).Keys | Where-Object { -not $script:baseDirs.ContainsKey($_) } | Sort-Object)
+    $names = @(); $errs = @()
+    foreach ($d in $new) {
+        $n = Split-Path -Leaf $d
+        if ($names -contains $n) { $n = "$n (2)" }
+        $status.Text = "Kopiuję $n do Twojego PC..."; $form.Refresh()
+        robocopy $d (Join-Path $dstRoot $n) /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) { $errs += "$n (robocopy $LASTEXITCODE)" } else { $names += $n }
+    }
+    $res = if (-not $new) { "$id|err|Nie znaleziono nowych folderów w Program Files, AppData\Local\Programs, C:\Games ani wprost na C:\." }
+           elseif ($errs) { "$id|err|Błąd kopiowania: " + ($errs -join ', ') }
+           else { "$id|ok|" + ($names -join ';') }
+    [IO.File]::WriteAllText((Join-Path $dstRoot 'done.txt'), $res)
+    $status.Text = if ($errs -or -not $new) { 'Zabieranie programu nie powiodło się - szczegóły w oknie na Twoim PC.' } else { 'Skopiowano: ' + ($names -join ', ') + '. Przenoszę na Twoim PC.' }
+    $takeWatch.Start()
+})
+
 # ---------- Window ----------
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "SebSandbox - $srcName"
@@ -387,6 +477,7 @@ $form.Add_Shown({
     $script:baseFiles = Get-FileSnap
     $script:baseReg   = Get-RegSnap
     $script:baseTasks = Get-TaskSnap
+    $script:baseDirs  = Get-ProgDirs
     $script:rootPids  = @()
     $script:testStart = Get-Date
     Start-Target
@@ -396,6 +487,7 @@ $form.Add_Shown({
     $autoTxt = if ($auto) { 'Raport automatyczny: ' + ($auto -join ' i ') + '.' } else { "Raport automatyczny wyłączony - kliknij 'Zrób raport'." }
     $status.Text = "Program uruchomiony. $autoTxt`nZamknięcie piaskownicy usuwa całe środowisko."
     $panel.Enabled = $true
+    $takeWatch.Start()
     if ($autoExit) { $watch.Start() }
     if ($autoMinutes -gt 0) { $periodic.Start() }
 })

@@ -1,7 +1,8 @@
-﻿param([string]$Path)
+﻿param([string]$Path, [string]$Folder)
 # SebSandbox - test programów w Windows Sandbox.
 #   bez -Path : okno główne (wybór pliku, przeciąganie, ostatnie testy)
 #   z -Path   : okno opcji dla wskazanego pliku (menu kontekstowe, przeciągnięcie na skrót)
+#   z -Folder : konsola PowerShell w piaskownicy z tym folderem podłączonym z pełnym dostępem (menu kontekstowe folderu)
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 Add-Type -Namespace SebSbHost -Name Native -MemberDefinition @'
@@ -59,11 +60,28 @@ function Test-Runnable([string]$p) {
 }
 
 # ---------------------------------------------------------------- uruchomienie testu
+# plik leży na napędzie z zamontowanego obrazu ISO? -> pełna ścieżka pliku .iso, inaczej $null
+function Get-IsoImage([string]$p) {
+    $d = $null; try { $d = New-Object System.IO.DriveInfo ([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($p))) } catch { }
+    if (-not $d -or $d.DriveType -ne [System.IO.DriveType]::CDRom) { return $null }
+    $letter = $d.Name.Substring(0, 1)
+    $iso = $null
+    try { $iso = (Get-Volume -DriveLetter $letter -ErrorAction Stop | Get-DiskImage -ErrorAction Stop).ImagePath } catch { }
+    if (-not $iso) {
+        try { $iso = (Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_DiskImage -ErrorAction Stop | Where-Object { $_.Attached -and $_.ImagePath -and ((Get-DiskImage -ImagePath $_.ImagePath | Get-Volume -ErrorAction SilentlyContinue).DriveLetter -eq $letter) } | Select-Object -First 1).ImagePath } catch { }
+    }
+    if ($iso -and (Test-Path -LiteralPath $iso)) { return $iso }
+    return $null
+}
+$isoFolderText = 'Plik z obrazu ISO - podłączę cały obraz (tylko do odczytu)'
 function Start-Run([string]$File, $o) {
     $Internet = [bool]$o.Internet; $WholeFolder = [bool]$o.Folder
     $name = [IO.Path]::GetFileName($File)
     $full = [IO.Path]::GetFullPath($File)
     $appDir = $null; $rel = $null
+    # plik z obrazu ISO: zawsze cały obraz, bez pytania o folder (piaskownica montuje ISO u siebie)
+    $isoImg = Get-IsoImage $full
+    if ($isoImg) { $WholeFolder = $true }
     if ($WholeFolder) {
         $owner = New-Object System.Windows.Forms.Form
         $owner.TopMost = $true
@@ -71,7 +89,8 @@ function Start-Run([string]$File, $o) {
         $dlg.Description = "Wybierz folder, który ma być widoczny w piaskownicy (tylko do odczytu). Musi zawierać $name. Domyślnie: folder pliku."
         $dlg.SelectedPath = Split-Path -Parent $full
         $dlg.ShowNewFolderButton = $false
-        while ($true) {
+        if ($isoImg) { $appDir = $full.Substring(0, 2) }
+        while (-not $isoImg) {
             if ($dlg.ShowDialog($owner) -ne 'OK') { return $null }
             $appDir = $dlg.SelectedPath.TrimEnd('\')
             if (-not $full.StartsWith($appDir + '\', [StringComparison]::OrdinalIgnoreCase)) {
@@ -106,7 +125,33 @@ function Start-Run([string]$File, $o) {
     $extra = ''
     if ($WholeFolder) {
         [IO.File]::WriteAllText((Join-Path $in 'target.txt'), $rel, $utf8)
-        $extra += "<MappedFolder><HostFolder>$(Esc $appDir)</HostFolder><SandboxFolder>C:\Test\App</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder>"
+        # Windows Sandbox nie umie podłączyć napędu CD/DVD ani zamontowanego ISO (błąd "Value does not fall within
+        # the expected range"). Dla ISO: podłączamy folder z plikiem .iso, a piaskownica montuje go u siebie (Inside.ps1).
+        if ($isoImg) {
+            $iso = $isoImg
+            $sub = $appDir.Substring(2).Trim('\')
+            [IO.File]::WriteAllText((Join-Path $in 'iso.txt'), ([IO.Path]::GetFileName($iso) + '|' + $sub), $utf8)
+            $extra += "<MappedFolder><HostFolder>$(Esc (Split-Path -Parent $iso))</HostFolder><SandboxFolder>C:\Test\Iso</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder>"
+            $appDir = $null
+        } else {
+            $drv = $null; try { $drv = New-Object System.IO.DriveInfo ([IO.Path]::GetPathRoot($appDir)) } catch { }
+            if ($drv -and $drv.DriveType -eq [System.IO.DriveType]::CDRom) {
+                # prawdziwa płyta (bez pliku .iso) - kopiujemy wybrany folder do folderu testu
+                $copy = Join-Path $run 'App'
+                $mb = [math]::Round(((Get-ChildItem -LiteralPath $appDir -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1MB))
+                $wait = New-Object System.Windows.Forms.Form
+                $wait.Text = 'SebSandbox'; $wait.TopMost = $true; $wait.Size = '460,120'; $wait.StartPosition = 'CenterScreen'; $wait.FormBorderStyle = 'FixedDialog'; $wait.ControlBox = $false
+                $wl = New-Object System.Windows.Forms.Label; $wl.Dock = 'Fill'; $wl.TextAlign = 'MiddleCenter'
+                $wl.Text = "$appDir to napęd CD bez pliku ISO - Windows Sandbox nie umie go podłączyć.`nKopiuję $mb MB do folderu testu..."
+                $wait.Controls.Add($wl); $wait.Show(); $wait.Refresh()
+                robocopy $appDir $copy /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+                $rc = $LASTEXITCODE
+                $wait.Close()
+                if ($rc -ge 8) { [void][System.Windows.Forms.MessageBox]::Show("Kopiowanie z $appDir nie powiodło się (robocopy $rc).", 'SebSandbox'); return $null }
+                $appDir = $copy
+            }
+        }
+        if ($appDir) { $extra += "<MappedFolder><HostFolder>$(Esc $appDir)</HostFolder><SandboxFolder>C:\Test\App</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder>" }
     } else {
         Copy-Item -LiteralPath $full -Destination (Join-Path $in $safe)
     }
@@ -147,6 +192,74 @@ function Start-Run([string]$File, $o) {
         return $null
     }
     $run
+}
+
+# ---------------------------------------------------------------- konsola w piaskownicy z folderem (pełny dostęp)
+function Start-ConsoleRun([string]$Dir, [bool]$Internet) {
+    $full = [IO.Path]::GetFullPath($Dir)
+    if ($full.Length -gt 3) { $full = $full.TrimEnd('\') }
+    $leaf = if ($full.Length -le 3) { 'Dysk_' + $full.Substring(0, 1) } else { Split-Path -Leaf $full }
+    $safe = $leaf -replace '[^\w\.\-]', '_'
+    $run  = Join-Path $runsDir ('{0}_konsola_{1}' -f (Get-Date -Format 'yyyyMMdd_HHmmss'), $safe)
+    $in   = Join-Path $run 'In'
+    New-Item -ItemType Directory -Path $in -Force | Out-Null
+    $utf8 = New-Object System.Text.UTF8Encoding $true
+    $sbDir = "C:\Users\WDAGUtilityAccount\Desktop\$leaf"
+    $swap = if ([SebSbHost.Native]::GetSystemMetrics(23) -ne 0) { '1' } else { '0' }
+    [IO.File]::WriteAllText((Join-Path $in 'mouse.txt'), $swap, $utf8)
+    [IO.File]::WriteAllText((Join-Path $in 'console.txt'), $sbDir, $utf8)
+    $net = if ($Internet) { 'Enable' } else { 'Disable' }
+    $wsb = @"
+<Configuration>
+  <vGPU>Enable</vGPU>
+  <MemoryInMB>8192</MemoryInMB>
+  <Networking>$net</Networking>
+  <ClipboardRedirection>Disable</ClipboardRedirection>
+  <AudioInput>Disable</AudioInput>
+  <VideoInput>Disable</VideoInput>
+  <PrinterRedirection>Disable</PrinterRedirection>
+  <MappedFolders>
+    <MappedFolder><HostFolder>$(Esc $in)</HostFolder><SandboxFolder>C:\Test\In</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder>
+    <MappedFolder><HostFolder>$(Esc $tools)</HostFolder><SandboxFolder>C:\Test\Tools</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder>
+    <MappedFolder><HostFolder>$(Esc $full)</HostFolder><SandboxFolder>$(Esc $sbDir)</SandboxFolder><ReadOnly>false</ReadOnly></MappedFolder>
+  </MappedFolders>
+  <LogonCommand>
+    <Command>powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\Test\Tools\Console.ps1</Command>
+  </LogonCommand>
+</Configuration>
+"@
+    $wsbPath = Join-Path $run 'test.wsb'
+    [IO.File]::WriteAllText($wsbPath, $wsb, (New-Object System.Text.UTF8Encoding $false))
+    $mode = 'konsola, folder z zapisem, ' + $(if ($Internet) { 'z internetem' } else { 'bez internetu' })
+    [IO.File]::WriteAllText((Join-Path $run 'info.txt'), "$full`r`n$mode", $utf8)
+    try { Start-Process -FilePath $wsbPath -ErrorAction Stop }
+    catch {
+        [void](Msg "Nie udało się uruchomić Windows Sandbox. Sprawdź, czy funkcja jest włączona (instalator SebSandbox to sprawdza).`n`n$($_.Exception.Message)" 'OK' 'Error')
+        Remove-Item -LiteralPath $run -Recurse -Force -ErrorAction SilentlyContinue
+        return $null
+    }
+    $run
+}
+
+# ---------------------------------------------------------------- zabieranie zainstalowanego programu z piaskownicy
+$takeDirs = @{ Games = 'E:\Games'; Programs = 'E:\Programs' }
+function Select-TakeDest([bool]$game) {
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = 'SebSandbox'; $f.Font = $font; $f.TopMost = $true; $f.StartPosition = 'CenterScreen'
+    $f.Size = New-Object System.Drawing.Size(520, 170); $f.FormBorderStyle = 'FixedDialog'; $f.MaximizeBox = $false; $f.MinimizeBox = $false
+    $l = New-Object System.Windows.Forms.Label
+    $l.Location = '15,15'; $l.Size = '480,40'
+    $l.Text = "Dokąd przenieść zainstalowany program?$(if ($game) { '  (wygląda na grę)' })"
+    $bg = New-Object System.Windows.Forms.Button; $bg.Text = "Games  ($($takeDirs.Games))"; $bg.Location = '15,65'; $bg.Size = '170,32'; $bg.DialogResult = 'Yes'
+    $bp = New-Object System.Windows.Forms.Button; $bp.Text = "Programs  ($($takeDirs.Programs))"; $bp.Location = '195,65'; $bp.Size = '190,32'; $bp.DialogResult = 'No'
+    $bc = New-Object System.Windows.Forms.Button; $bc.Text = 'Anuluj'; $bc.Location = '395,65'; $bc.Size = '95,32'; $bc.DialogResult = 'Cancel'
+    $f.Controls.AddRange(@($l, $bg, $bp, $bc))
+    $f.AcceptButton = $(if ($game) { $bg } else { $bp }); $f.CancelButton = $bc
+    $f.Add_Shown({ $f.AcceptButton.Focus() })
+    $r = $f.ShowDialog()
+    if ($r -eq 'Yes') { return $takeDirs.Games }
+    if ($r -eq 'No') { return $takeDirs.Programs }
+    return $null
 }
 
 # ---------------------------------------------------------------- okno raportu
@@ -198,10 +311,63 @@ function Show-ReportWindow([string]$run, [switch]$Background) {
         Set-Clipboard -Value ([IO.File]::ReadAllText($report))
         $status.Text = '  Zawartość raportu skopiowana do schowka.'
     }
+    & $add 'Zabierz program (Games / Programs)' {
+        if (-not (Test-Path -LiteralPath $report)) { [void](Msg "Brak raportu. Najpierw kliknij 'Zrób raport' w piaskownicy i sprawdź go."); return }
+        $rep = ''; try { $rep = [IO.File]::ReadAllText($report) } catch {}
+        $isGame = $rep -match 'UnityPlayer\.dll|GameAssembly\.dll|\\Engine\\Binaries\\|steam_api|EOSSDK|galaxy64\.dll|\\Games?\\'
+        $dest = Select-TakeDest $isGame
+        if (-not $dest) { return }
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        $take.Id = Get-Date -Format 'yyyyMMddHHmmssfff'; $take.Dest = $dest; $take.Btn = $this; $take.Start = Get-Date
+        try { [IO.File]::WriteAllText((Join-Path $run 'In\take.txt'), $take.Id) }
+        catch { [void](Msg "Nie udało się wysłać polecenia do piaskownicy.`n$($_.Exception.Message)" 'OK' 'Warning'); return }
+        $this.Enabled = $false
+        $status.Text = "  Piaskownica kopiuje zainstalowany program do Out - nie zamykaj jej. Potem przeniosę go do $dest."
+        $takeTimer.Start()
+    }
+    & $add 'Otwórz folder Out' {
+        $o = Join-Path $run 'Out'
+        if (Test-Path -LiteralPath $o) { Start-Process explorer.exe -ArgumentList "`"$o`"" }
+        else { [void](Msg 'Folder Out tego testu już nie istnieje.') }
+    }
     & $add 'Otwórz folder testu' {
         if (Test-Path -LiteralPath $run) { Start-Process explorer.exe -ArgumentList "`"$run`"" }
         else { [void](Msg 'Folder testu został już usunięty.') }
     }
+
+    $take = @{ Id = $null; Dest = $null; Btn = $null; Start = $null }
+    $takeTimer = New-Object System.Windows.Forms.Timer
+    $takeTimer.Interval = 1500
+    $takeTimer.Add_Tick({
+        $doneFile = Join-Path $run 'Out\Take\done.txt'
+        $d = $null
+        if (Test-Path -LiteralPath $doneFile) { try { $d = [IO.File]::ReadAllText($doneFile).Trim() } catch {} }
+        if (-not $d -or -not $d.StartsWith($take.Id + '|')) {
+            if (((Get-Date) - $take.Start).TotalSeconds -gt 20 -and -not (Test-Path -LiteralPath (Join-Path $run 'Out\Take'))) {
+                $takeTimer.Stop(); $take.Btn.Enabled = $true
+                $status.Text = '  Piaskownica nie odpowiada.'
+                [void](Msg "Piaskownica nie zaczęła kopiowania. Czy jest jeszcze otwarta? Ten test mógł być uruchomiony starszą wersją SebSandbox - wtedy zabieranie nie działa." 'OK' 'Warning')
+            }
+            return
+        }
+        $takeTimer.Stop(); $take.Btn.Enabled = $true
+        $parts = $d.Split('|', 3)
+        if ($parts[1] -ne 'ok') { $status.Text = '  Zabieranie nie powiodło się.'; [void](Msg "Piaskownica nie skopiowała programu:`n$($parts[2])" 'OK' 'Warning'); return }
+        $moved = @()
+        foreach ($n in ($parts[2] -split ';' | Where-Object { $_ })) {
+            $src = Join-Path $run "Out\Take\$n"
+            $dst = Join-Path $take.Dest $n
+            if (Test-Path -LiteralPath $dst) { $dst = "$dst (piaskownica $(Get-Date -Format 'yyyy-MM-dd HHmm'))" }
+            try { Move-Item -LiteralPath $src -Destination $dst -ErrorAction Stop; $moved += $dst }
+            catch { [void](Msg "Nie udało się przenieść $n do $($take.Dest):`n$($_.Exception.Message)" 'OK' 'Warning') }
+        }
+        Remove-Item -LiteralPath $doneFile -Force -ErrorAction SilentlyContinue
+        if ($moved) {
+            $status.Text = '  Przeniesiono: ' + ($moved -join ', ')
+            Start-Process explorer.exe -ArgumentList "`"$($moved[0])`""
+        }
+    })
+    $form.Add_FormClosed({ $takeTimer.Stop() })
 
     $state = @{ Last = [datetime]::MinValue }
     $timer = New-Object System.Windows.Forms.Timer
@@ -228,6 +394,40 @@ function Show-ReportWindow([string]$run, [switch]$Background) {
     [void]$form.ShowDialog()
 }
 
+# ---------------------------------------------------------------- tryb: folder wskazany (konsola w piaskownicy)
+if ($Folder) {
+    $Folder = $Folder.Trim().Trim('"')
+    if ($Folder -match '^[A-Za-z]:$') { $Folder += '\' }
+    if (-not (Test-Path -LiteralPath $Folder -PathType Container)) { [void](Msg "To nie jest folder:`n$Folder" 'OK' 'Warning'); exit }
+    $Folder = [IO.Path]::GetFullPath($Folder)
+    $opt = Get-Opt
+    $cf = New-Object System.Windows.Forms.Form
+    $cf.Text = 'SebSandbox - konsola'; $cf.Font = $font
+    if ($appIcon) { $cf.Icon = $appIcon }
+    $cf.Size = New-Object System.Drawing.Size(560, 230)
+    $cf.StartPosition = 'CenterScreen'; $cf.FormBorderStyle = 'FixedDialog'; $cf.MaximizeBox = $false; $cf.MinimizeBox = $false; $cf.TopMost = $true
+    $l1 = New-Object System.Windows.Forms.Label
+    $l1.Text = "Folder: $Folder"; $l1.Location = '15,15'; $l1.Size = '520,20'; $l1.AutoEllipsis = $true
+    $l2 = New-Object System.Windows.Forms.Label
+    $l2.Text = "Pełny dostęp: zmiany zrobione w piaskownicy w tym folderze (zapis, usuwanie) trafiają do prawdziwego folderu na komputerze. W piaskownicy folder jest na pulpicie, konsola PowerShell otworzy się w nim."
+    $l2.Location = '15,40'; $l2.Size = '520,50'; $l2.ForeColor = [System.Drawing.Color]::DarkRed
+    $cbNet3 = New-Object System.Windows.Forms.CheckBox
+    $cbNet3.Text = 'Internet'; $cbNet3.Location = '15,95'; $cbNet3.Size = '430,24'; $cbNet3.Checked = $opt.Internet
+    $bRun3 = New-Object System.Windows.Forms.Button
+    $bRun3.Text = 'Uruchom'; $bRun3.Location = '15,140'; $bRun3.Size = '110,30'; $bRun3.DialogResult = 'OK'
+    $bCancel3 = New-Object System.Windows.Forms.Button
+    $bCancel3.Text = 'Anuluj'; $bCancel3.Location = '425,140'; $bCancel3.Size = '100,30'; $bCancel3.DialogResult = 'Cancel'
+    $cf.Controls.AddRange(@($l1, $l2, $cbNet3, $bRun3, $bCancel3))
+    $cf.AcceptButton = $bRun3; $cf.CancelButton = $bCancel3
+    if ($cf.ShowDialog() -ne 'OK') { exit }
+    $downloads = (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path
+    if ($Folder.Length -le 3 -or $Folder.TrimEnd('\') -ieq $downloads.TrimEnd('\')) {
+        if ((Msg "Wybrałeś $Folder - piaskownica dostanie pełny dostęp (zapis i usuwanie) do całego tego folderu. Kontynuować?" 'YesNo' 'Warning') -ne 'Yes') { exit }
+    }
+    [void](Start-ConsoleRun $Folder $cbNet3.Checked)
+    exit
+}
+
 # ---------------------------------------------------------------- tryb: plik wskazany (menu kontekstowe)
 if ($Path) {
     if (-not (Test-Runnable $Path)) { [void](Msg "To nie jest plik .exe ani .msi:`n$Path" 'OK' 'Warning'); exit }
@@ -244,6 +444,8 @@ if ($Path) {
     $cbNet.Text = 'Internet (program może łączyć się z siecią)'; $cbNet.Location = '15,45'; $cbNet.Size = '430,24'; $cbNet.Checked = $opt.Internet
     $cbFolder = New-Object System.Windows.Forms.CheckBox
     $cbFolder.Text = 'Podłącz folder programu (wybierzesz który, tylko do odczytu)'; $cbFolder.Location = '15,72'; $cbFolder.Size = '430,24'; $cbFolder.Checked = $opt.Folder
+    $isIso = [bool](Get-IsoImage $Path)
+    if ($isIso) { $cbFolder.Checked = $true; $cbFolder.Enabled = $false; $cbFolder.Text = $isoFolderText }
 
     $bRun = New-Object System.Windows.Forms.Button
     $auto = Add-AutoControls $of 15 102 $opt
@@ -257,7 +459,7 @@ if ($Path) {
     $of.Controls.AddRange(@($lbl, $cbNet, $cbFolder, $bRun, $bClean, $bCancel))
     $of.AcceptButton = $bRun; $of.CancelButton = $bCancel
     if ($of.ShowDialog() -ne 'OK') { exit }
-    $o = @{ Internet = $cbNet.Checked; Folder = $cbFolder.Checked; AutoExit = $auto.Exit.Checked; Every = $auto.Every.Checked; Minutes = [int]$auto.Num.Value }
+    $o = @{ Internet = $cbNet.Checked; Folder = $(if ($isIso) { $opt.Folder } else { $cbFolder.Checked }); AutoExit = $auto.Exit.Checked; Every = $auto.Every.Checked; Minutes = [int]$auto.Num.Value }
     Save-Opt $o
     $run = Start-Run $Path $o
     if ($run) { Show-ReportWindow $run -Background }
@@ -317,6 +519,12 @@ $sel = @{ File = $null }
 function Set-File([string]$p) {
     if (-not (Test-Runnable $p)) { [void](Msg "To nie jest plik .exe ani .msi:`n$p" 'OK' 'Warning'); return }
     $sel.File = $p
+    if (Get-IsoImage $p) {
+        if ($cbFolder2.Enabled) { $sel.FolderUser = $cbFolder2.Checked }
+        $cbFolder2.Checked = $true; $cbFolder2.Enabled = $false; $cbFolder2.Text = $isoFolderText
+    } elseif (-not $cbFolder2.Enabled) {
+        $cbFolder2.Enabled = $true; $cbFolder2.Checked = [bool]$sel.FolderUser; $cbFolder2.Text = 'Podłącz folder programu (wybierzesz który, tylko do odczytu)'
+    }
     $tbFile.Text = $p; $tbFile.ForeColor = [System.Drawing.SystemColors]::WindowText
     $bGo.Enabled = $true
 }
@@ -348,7 +556,7 @@ $mf.Add_DragEnter({ param($s, $e) if ($e.Data.GetDataPresent([System.Windows.For
 $mf.Add_DragDrop({ param($s, $e) $f = $e.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop); if ($f) { Set-File $f[0] } })
 $bGo.Add_Click({
     if (-not $sel.File) { return }
-    $o = @{ Internet = $cbNet2.Checked; Folder = $cbFolder2.Checked; AutoExit = $auto2.Exit.Checked; Every = $auto2.Every.Checked; Minutes = [int]$auto2.Num.Value }
+    $o = @{ Internet = $cbNet2.Checked; Folder = $(if ($cbFolder2.Enabled) { $cbFolder2.Checked } else { [bool]$sel.FolderUser }); AutoExit = $auto2.Exit.Checked; Every = $auto2.Every.Checked; Minutes = [int]$auto2.Num.Value }
     Save-Opt $o
     $r = Start-Run $sel.File $o
     Update-Runs

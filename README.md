@@ -9,6 +9,7 @@ Uruchamianie niepewnych programów (`.exe`, `.msi`) w **Windows Sandbox** i rapo
 ## Funkcje
 
 - **Prawy klik → „Uruchom w piaskownicy”** na pliku `.exe` / `.msi` albo okno główne z menu Start (wybór pliku, przeciąganie, lista ostatnich testów).
+- **Prawy klik na folderze → „Konsola w piaskownicy (pełny dostęp do folderu)”** - Windows Sandbox z tym folderem na pulpicie (zapis i usuwanie trafiają do prawdziwego folderu) i otwartą w nim konsolą PowerShell; internet do wyboru.
 - **Opcje testu:** internet wł./wył., podłączenie folderu programu (dowolny folder nadrzędny, tylko do odczytu, bez kopiowania), raport automatyczny po zamknięciu programu i/lub co N minut.
 - **Raport** z sekcją **PODEJRZANE** na początku:
   - pliki nowe / zmienione / usunięte (Program Files, ProgramData, profil użytkownika, Temp, System32, sterowniki, Autostart, `hosts`),
@@ -46,6 +47,7 @@ Tryb cichy (np. w skryptach): `SebSandbox-Setup.exe -Silent [-Target <folder>]`.
 src/                       program (instalowany do wybranego folderu)
   Start-SebSandbox.ps1     okno główne / okno opcji / okno raportu (host)
   Tools/Inside.ps1         działa w piaskownicy: monitorowanie, uruchomienie programu, raport
+  Tools/Console.ps1        działa w piaskownicy: konsola PowerShell w podłączonym folderze
   Register.ps1             menu kontekstowe, skróty, wpis w Zainstalowanych aplikacjach
   Uninstall.ps1, Clean-Runs.ps1, SebSandbox.ico
 build/                     szablon instalatora i skrypty budowania

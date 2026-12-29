@@ -2,7 +2,7 @@
 $here    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $src     = Join-Path (Split-Path -Parent $here) 'src'
 $version = ([IO.File]::ReadAllText((Join-Path $here 'version.txt'))).Trim()
-$files   = 'Start-SebSandbox.ps1', 'Tools\Inside.ps1', 'Register.ps1', 'Uninstall.ps1', 'Clean-Runs.ps1', 'SebSandbox.ico'
+$files   = 'Start-SebSandbox.ps1', 'Tools\Inside.ps1', 'Tools\Console.ps1', 'Register.ps1', 'Uninstall.ps1', 'Clean-Runs.ps1', 'SebSandbox.ico'
 $lines = foreach ($f in $files) {
     $p = Join-Path $src $f
     if (-not (Test-Path -LiteralPath $p)) { throw "Brak pliku: $p" }
