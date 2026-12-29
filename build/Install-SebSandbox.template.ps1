@@ -1,5 +1,5 @@
 ﻿param([switch]$Silent, [string]$Target)
-# SebSandbox - instalator (szablon). Build.cmd -> Make-Installer.ps1 wstawia pliki z ..\src w miejsce __FILES__,
+# SebSandbox - instalator (szablon). Build.cmd -> Make-Installer.ps1 wstawia pliki z ..\src do tabeli $Files,
 # potem ps2exe kompiluje wynik do SebSandbox-Setup.exe.
 # -Silent : instalacja bez okien z domyślnymi opcjami (lub z install.json, jeśli jest w folderze docelowym).
 $Version = '__VERSION__'

@@ -262,6 +262,20 @@ function Select-TakeDest([bool]$game) {
     return $null
 }
 
+# Nazwy w done.txt pochodzą z piaskownicy, więc są niezaufane. Zwraca ścieżkę tylko dla zwykłego folderu
+# leżącego bezpośrednio w Out\Take; ścieżki, "..", pliki i dowiązania (junction/symlink) dają $null.
+function Get-TakeSource([string]$takeDir, [string]$n) {
+    if ($n -match '[\\/:*?"<>|\x00-\x1f]' -or $n -match '[ .]$') { return $null }
+    $link = [IO.FileAttributes]::ReparsePoint
+    try {
+        $root = Get-Item -LiteralPath $takeDir -Force -ErrorAction Stop
+        $item = Get-Item -LiteralPath (Join-Path $takeDir $n) -Force -ErrorAction Stop
+    } catch { return $null }
+    if (-not $root.PSIsContainer -or ($root.Attributes -band $link)) { return $null }
+    if (-not $item.PSIsContainer -or ($item.Attributes -band $link)) { return $null }
+    $item.FullName
+}
+
 # ---------------------------------------------------------------- okno raportu
 function Show-ReportWindow([string]$run, [switch]$Background) {
     $report = Join-Path $run 'Out\raport.txt'
@@ -355,7 +369,8 @@ function Show-ReportWindow([string]$run, [switch]$Background) {
         if ($parts[1] -ne 'ok') { $status.Text = '  Zabieranie nie powiodło się.'; [void](Msg "Piaskownica nie skopiowała programu:`n$($parts[2])" 'OK' 'Warning'); return }
         $moved = @()
         foreach ($n in ($parts[2] -split ';' | Where-Object { $_ })) {
-            $src = Join-Path $run "Out\Take\$n"
+            $src = Get-TakeSource (Join-Path $run 'Out\Take') $n
+            if (-not $src) { [void](Msg "Pominięto niedozwolony element z piaskownicy (przenoszę tylko zwykłe foldery):`n$n" 'OK' 'Warning'); continue }
             $dst = Join-Path $take.Dest $n
             if (Test-Path -LiteralPath $dst) { $dst = "$dst (piaskownica $(Get-Date -Format 'yyyy-MM-dd HHmm'))" }
             try { Move-Item -LiteralPath $src -Destination $dst -ErrorAction Stop; $moved += $dst }
@@ -364,8 +379,9 @@ function Show-ReportWindow([string]$run, [switch]$Background) {
         Remove-Item -LiteralPath $doneFile -Force -ErrorAction SilentlyContinue
         if ($moved) {
             $status.Text = '  Przeniesiono: ' + ($moved -join ', ')
-            Start-Process explorer.exe -ArgumentList "`"$($moved[0])`""
-        }
+            # /select tylko zaznacza element; sama ścieżka do pliku uruchomiłaby go na tym komputerze
+            Start-Process explorer.exe -ArgumentList "/select,`"$($moved[0])`""
+        } else { $status.Text = '  Niczego nie przeniesiono.' }
     })
     $form.Add_FormClosed({ $takeTimer.Stop() })
 

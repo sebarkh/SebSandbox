@@ -10,5 +10,9 @@ $lines = foreach ($f in $files) {
 }
 $t   = [IO.File]::ReadAllText((Join-Path $here 'Install-SebSandbox.template.ps1'))
 $out = $t.Replace('__FILES__', ($lines -join "`r`n")).Replace('__VERSION__', $version)
+# kontrola składni przed kompilacją: ps2exe skompilowałby także uszkodzony skrypt
+$err = $null; $tok = $null
+[void][Management.Automation.Language.Parser]::ParseInput($out, [ref]$tok, [ref]$err)
+if ($err.Count) { throw "Install-SebSandbox.ps1: błędy składni ($($err.Count)): $($err[0].Message)" }
 [IO.File]::WriteAllText((Join-Path $here 'Install-SebSandbox.ps1'), $out, (New-Object System.Text.UTF8Encoding $true))
 Write-Host "Install-SebSandbox.ps1 $version - gotowy" -ForegroundColor Green
